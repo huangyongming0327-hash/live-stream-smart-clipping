@@ -71,7 +71,7 @@ async function flush() {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
-async function createRuntime(sourcePath) {
+async function createRuntime(sourcePath, prepareProxy = true) {
   const ids = [
     "sourceName", "candidateCount", "candidateList", "emptyCandidates",
     "previewHeading", "reviewStatus", "video", "videoError", "currentTime",
@@ -128,8 +128,10 @@ async function createRuntime(sourcePath) {
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(sourcePath, "utf8"), context);
   await flush();
-  await vm.runInContext("requestPreviewProxy(false)", context);
-  await flush();
+  if (prepareProxy) {
+    await vm.runInContext("requestPreviewProxy(false)", context);
+    await flush();
+  }
   return {
     context,
     video: byId.video,
@@ -140,6 +142,29 @@ async function createRuntime(sourcePath) {
     },
     eval(code) { return vm.runInContext(code, context); },
   };
+}
+
+function snapshot(runtime) {
+  return JSON.parse(runtime.eval(`JSON.stringify({
+    selected: state.selected.id,
+    paused: elements.video.paused,
+    pauseCount: elements.video.pauseCount,
+    active: state.rangePreviewActive,
+    pendingPlayRequestId: state.pendingPlayRequestId,
+    activePlayRequestId: state.activePlayRequestId,
+    playRequestId: state.playRequestId,
+    pendingStartMs: state.pendingStartMs,
+    proxyPosts,
+    message: elements.videoError.textContent
+  })`));
+}
+
+async function stopAtEnd(runtime, endSeconds) {
+  runtime.eval("elements.video.currentTime = (state.startMs + 100) / 1000");
+  await runtime.eval("elements.video.emit('timeupdate')");
+  runtime.eval(`elements.video.currentTime = ${endSeconds}`);
+  await runtime.eval("elements.video.emit('timeupdate')");
+  return snapshot(runtime);
 }
 
 async function begin(runtime, candidateId, play) {
@@ -197,6 +222,35 @@ async function oldLateAfterNew(sourcePath, switchCandidate) {
   })`);
 }
 
+async function settlementOrder(sourcePath, currentFirst) {
+  const runtime = await createRuntime(sourcePath);
+  const old = deferred();
+  const {pending: oldPending} = await begin(runtime, "A", old);
+  runtime.fireTimeout();
+  await oldPending;
+
+  const current = deferred();
+  const {pending: currentPending} = await begin(runtime, "B", current);
+  const pauseCountBeforeLateOld = runtime.video.pauseCount;
+  let whileCurrentPending = null;
+  if (currentFirst) {
+    // Both settle in one turn: the newer continuation has not run yet when
+    // the stale promise queues its callback.
+    current.resolve();
+    old.resolve();
+  } else {
+    old.resolve();
+    await flush();
+    whileCurrentPending = snapshot(runtime);
+    current.resolve();
+  }
+  await currentPending;
+  await flush();
+  const playing = snapshot(runtime);
+  const ended = await stopAtEnd(runtime, 365.116);
+  return {pauseCountBeforeLateOld, whileCurrentPending, playing, ended};
+}
+
 async function consecutive(sourcePath) {
   const runtime = await createRuntime(sourcePath);
   runtime.eval("selectCandidate('B')");
@@ -207,20 +261,48 @@ async function consecutive(sourcePath) {
   await flush();
   const second = runtime.eval("elements.previewRange.emit('click')");
   await flush();
+  const pauseCountBeforeLateOld = runtime.video.pauseCount;
   current.resolve();
-  await second;
   old.resolve();
+  await second;
   await first;
   await flush();
-  runtime.eval("selectCandidate('A')");
-  runtime.eval("selectCandidate('B')");
-  return runtime.eval(`JSON.stringify({
-    selected: state.selected.id,
-    paused: elements.video.paused,
-    active: state.rangePreviewActive,
-    proxyPosts,
-    message: elements.videoError.textContent
-  })`);
+  const playing = snapshot(runtime);
+  const ended = await stopAtEnd(runtime, 365.116);
+  return {pauseCountBeforeLateOld, playing, ended};
+}
+
+async function candidateRoundTrip(sourcePath) {
+  const runtime = await createRuntime(sourcePath);
+  const ranges = [
+    ["A", 600.0],
+    ["B", 365.116],
+    ["A", 600.0],
+  ];
+  const stages = [];
+  for (const [candidate, end] of ranges) {
+    const play = deferred();
+    const {pending} = await begin(runtime, candidate, play);
+    play.resolve();
+    await pending;
+    await flush();
+    const playing = snapshot(runtime);
+    const ended = await stopAtEnd(runtime, end);
+    stages.push({candidate, playing, ended});
+  }
+  return {stages, proxyPosts: runtime.context.proxyPosts};
+}
+
+async function originalPlayable(sourcePath) {
+  const runtime = await createRuntime(sourcePath, false);
+  const play = deferred();
+  const {pending} = await begin(runtime, "B", play);
+  play.resolve();
+  await pending;
+  await flush();
+  const playing = snapshot(runtime);
+  const ended = await stopAtEnd(runtime, 365.116);
+  return {playing, ended};
 }
 
 (async () => {
@@ -238,7 +320,11 @@ async function consecutive(sourcePath) {
     lateFailure: JSON.parse(await timeoutThenLate(sourcePath, true)),
     oldLateAfterNew: JSON.parse(await oldLateAfterNew(sourcePath, false)),
     switchDuringTimeout: JSON.parse(await oldLateAfterNew(sourcePath, true)),
-    consecutive: JSON.parse(await consecutive(sourcePath)),
+    currentThenOldSameTurn: await settlementOrder(sourcePath, true),
+    oldWhileCurrentPending: await settlementOrder(sourcePath, false),
+    consecutive: await consecutive(sourcePath),
+    candidateRoundTrip: await candidateRoundTrip(sourcePath),
+    originalPlayable: await originalPlayable(sourcePath),
   };
   process.stdout.write(JSON.stringify(results));
 })().catch((error) => { console.error(error); process.exit(1); });

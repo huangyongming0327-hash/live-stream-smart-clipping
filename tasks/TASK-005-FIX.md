@@ -85,3 +85,24 @@ FIX2 验证：review/proxy 专项 `78 passed`；Windows 路径安全定向 `5 pa
 `277 passed, 1 deselected`、ASR `91 passed, 2 deselected`，`pip check` 通过。直接执行完整 `pytest tests -q`
 为 `314 passed, 2 failed`；两项失败仍是既有 FFmpeg 安装器隔离测试中的子 PowerShell
 `CommandNotFoundException`，本任务未修改无关安装器。
+
+## TASK-005-FIX3：R2 剩余阻断修复
+
+- B1：缓存契约提升至 v3。生成期间持有受控缓存目录的 Windows 句柄租约并拒绝 reparse
+  point；临时文件、最终代理及所有权收据记录稳定文件身份。最终文件通过不可覆盖式句柄重命名
+  发布，清理只删除身份仍匹配的本次文件。代理 POST 后记录已验证文件身份，GET、HEAD 与 Range
+  从重新验证后保持打开的同一文件句柄读取，路径被普通文件替换后关闭失败且不提供替换字节。
+- B2：播放状态明确区分最新请求正在等待与已经播放。旧 `play()` Promise 迟到成功时，只要有
+  更新请求 pending 或 active 就不得暂停播放器；旧失败也不能覆盖新状态或提示。当前候选继续在
+  自己的 `end_ms` 停止，代理请求仍全程只有一次。
+- 正式回归新增缓存目录移动/替换、编码期间未知最终文件、POST 后文件替换，以及新旧 Promise
+  同轮完成、两种完成顺序、连续点击、超时后新请求和 A→B→A 中间状态检查；测试实际执行生产
+  `review.js`。
+
+FIX3 验证：review/proxy 全套 `81 passed`；B1 定向 `15 passed`；B2 pytest `1 passed` 且生产
+Node harness 退出码 0；media/probe `48 passed`；JavaScript 两个文件语法检查通过。完整
+source-only 为基础 `280 passed, 1 deselected`、ASR `91 passed, 2 deselected`，三个 stage 退出码
+均为 0；`pip check` 为 `No broken requirements found.`。完整 `pytest tests -q` 为
+`317 passed, 2 failed`；两项仍为既有 FFmpeg 安装器隔离测试的子 PowerShell
+`CommandNotFoundException`，FIX3 未修改安装器。B3 保持 FIX2 已验证实现不变；未执行 GUI 自动化
+或 TASK-008。

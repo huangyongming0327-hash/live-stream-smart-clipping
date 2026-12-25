@@ -976,7 +976,7 @@ def test_preview_generation_is_atomic_source_bound_and_cached(tmp_path: Path) ->
     assert first.path == preview_proxy_path(inputs)
     assert inputs.video_sha256 in first.path.name
     assert first.path.parent.parent == inputs.analysis_path.parent / ".review_preview"
-    assert first.path.parent.name == "v2"
+    assert first.path.parent.name == "v3"
     assert first.path.read_bytes() == b"fake-h264-aac-mp4"
     assert first.width == 1280 and first.height == 720
     assert len(ffmpeg.calls) == 1
@@ -1163,7 +1163,7 @@ def test_preview_rejects_file_symlink_and_preserves_external_target(
     sentinel.write_bytes(b"external-user-sentinel")
     create_windows_link(output, sentinel, "SymbolicLink")
 
-    with pytest.raises(ReviewError, match="文件类型不安全"):
+    with pytest.raises(ReviewError, match="未知|不完整|文件类型不安全"):
         ensure_preview_proxy(
             inputs,
             paths=paths,
@@ -1173,6 +1173,72 @@ def test_preview_rejects_file_symlink_and_preserves_external_target(
 
     assert sentinel.read_bytes() == b"external-user-sentinel"
     assert list(output.parent.glob("*.part.mp4")) == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory-lease contract")
+def test_preview_directory_lease_blocks_move_and_cleans_only_owned_partial(
+    tmp_path: Path,
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    inputs, _, paths = make_review_inputs(work)
+    output = preview_proxy_path(inputs)
+    moved = tmp_path / "moved-owned-cache"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    observed: dict[str, Any] = {}
+
+    def process(_executable: Path, arguments: tuple[Any, ...], **_: Any) -> Any:
+        temporary = Path(arguments[-1])
+        temporary.write_bytes(b"fake-h264-aac-mp4")
+        sentinel = outside / temporary.name
+        sentinel.write_bytes(b"external-user-sentinel")
+        observed["temporary"] = temporary
+        observed["sentinel"] = sentinel
+        try:
+            os.replace(output.parent, moved)
+        except OSError:
+            observed["move_blocked"] = True
+            raise
+        observed["move_blocked"] = False
+        create_windows_link(output.parent, outside, "Junction")
+        return SimpleNamespace(elapsed_seconds=0.1)
+
+    with pytest.raises(ReviewError, match="兼容预览"):
+        ensure_preview_proxy(
+            inputs,
+            paths=paths,
+            process_function=process,
+            probe_function=FakePreviewProbe(inputs.video_path),
+        )
+
+    assert observed["move_blocked"] is True
+    assert observed["sentinel"].read_bytes() == b"external-user-sentinel"
+    assert not moved.exists()
+    assert list(output.parent.glob(".*.part.mp4")) == []
+
+
+def test_preview_does_not_overwrite_unknown_target_created_during_encode(
+    tmp_path: Path,
+) -> None:
+    inputs, _, paths = make_review_inputs(tmp_path)
+    output = preview_proxy_path(inputs)
+
+    def process(_executable: Path, arguments: tuple[Any, ...], **_: Any) -> Any:
+        Path(arguments[-1]).write_bytes(b"fake-h264-aac-mp4")
+        output.write_bytes(b"unknown-file-created-during-encode")
+        return SimpleNamespace(elapsed_seconds=0.1)
+
+    with pytest.raises(ReviewError, match="未知|占用"):
+        ensure_preview_proxy(
+            inputs,
+            paths=paths,
+            process_function=process,
+            probe_function=FakePreviewProbe(inputs.video_path),
+        )
+
+    assert output.read_bytes() == b"unknown-file-created-during-encode"
+    assert list(output.parent.glob(".*.part.mp4")) == []
 
 
 def test_preview_rejects_unowned_sentinel_and_cache_parent_file(tmp_path: Path) -> None:
@@ -1213,7 +1279,7 @@ def test_preview_rejects_abnormal_cache_target_and_rechecks_cached_inputs(
     inputs, _, paths = make_review_inputs(tmp_path)
     output = make_owned_preview_directory(inputs)
     output.mkdir()
-    with pytest.raises(ReviewError, match="文件类型不安全"):
+    with pytest.raises(ReviewError, match="未知|不完整|文件类型不安全"):
         ensure_preview_proxy(
             inputs,
             paths=paths,
@@ -1249,6 +1315,50 @@ def test_preview_server_never_serves_unvalidated_existing_file(tmp_path: Path) -
     with running_server(inputs) as server:
         status, _, _ = request(server, "GET", f"/media/preview?token={TOKEN}")
     assert status == 404
+
+
+def test_preview_server_rejects_validated_file_replaced_after_post(
+    tmp_path: Path,
+) -> None:
+    inputs, _, paths = make_review_inputs(tmp_path)
+    probe = FakePreviewProbe(inputs.video_path)
+
+    def generator(bound: ReviewInputs, **_: Any) -> PreviewResult:
+        return ensure_preview_proxy(
+            bound,
+            paths=paths,
+            process_function=FakeFFmpeg(),
+            probe_function=probe,
+        )
+
+    with running_server(inputs, preview_generator=generator, paths=paths) as server:
+        post_status, _, _ = request(
+            server, "POST", f"/api/preview-proxy?token={TOKEN}"
+        )
+        assert post_status == 200
+        output = preview_proxy_path(inputs)
+        replacement = tmp_path / "ordinary-replacement.mp4"
+        replacement.write_bytes(b"unvalidated-replacement-bytes")
+        os.replace(replacement, output)
+
+        get_status, _, get_body = request(
+            server, "GET", f"/media/preview?token={TOKEN}"
+        )
+        head_status, _, head_body = request(
+            server, "HEAD", f"/media/preview?token={TOKEN}"
+        )
+        range_status, _, range_body = request(
+            server,
+            "GET",
+            f"/media/preview?token={TOKEN}",
+            headers={"Range": "bytes=0-3"},
+        )
+
+    assert get_status == head_status == range_status == 404
+    assert get_body != b"unvalidated-replacement-bytes"
+    assert head_body == b""
+    assert range_body != b"unva"
+    assert output.read_bytes() == b"unvalidated-replacement-bytes"
 
 
 def local_real_ffmpeg_paths() -> FFmpegPaths:
@@ -1800,13 +1910,66 @@ def test_ui_deferred_play_requests_are_generation_safe() -> None:
         assert result[name]["active"] is False
         assert result[name]["proxyPosts"] == 1
         assert "已准备好" in result[name]["message"]
-    assert result["consecutive"] == {
-        "selected": "B",
-        "paused": True,
-        "active": False,
-        "proxyPosts": 1,
-        "message": "兼容预览已准备好。正式导出仍使用原视频，不影响成片画质。",
-    }
+    same_turn = result["currentThenOldSameTurn"]
+    assert same_turn["playing"]["selected"] == "B"
+    assert same_turn["playing"]["paused"] is False
+    assert same_turn["playing"]["active"] is True
+    assert same_turn["playing"]["pendingPlayRequestId"] is None
+    assert same_turn["playing"]["activePlayRequestId"] == same_turn["playing"][
+        "playRequestId"
+    ]
+    assert same_turn["playing"]["pauseCount"] == same_turn[
+        "pauseCountBeforeLateOld"
+    ]
+    assert same_turn["ended"]["paused"] is True
+    assert same_turn["ended"]["active"] is False
+    assert same_turn["ended"]["proxyPosts"] == 1
+
+    old_first = result["oldWhileCurrentPending"]
+    pending = old_first["whileCurrentPending"]
+    assert pending["paused"] is False
+    assert pending["active"] is False
+    assert pending["pendingPlayRequestId"] == pending["playRequestId"]
+    assert pending["activePlayRequestId"] is None
+    assert pending["pauseCount"] == old_first["pauseCountBeforeLateOld"]
+    assert old_first["playing"]["paused"] is False
+    assert old_first["playing"]["active"] is True
+    assert old_first["playing"]["pauseCount"] == old_first[
+        "pauseCountBeforeLateOld"
+    ]
+    assert old_first["ended"]["paused"] is True
+    assert old_first["ended"]["active"] is False
+    assert old_first["ended"]["proxyPosts"] == 1
+
+    consecutive = result["consecutive"]
+    assert consecutive["playing"]["selected"] == "B"
+    assert consecutive["playing"]["paused"] is False
+    assert consecutive["playing"]["active"] is True
+    assert consecutive["playing"]["pauseCount"] == consecutive[
+        "pauseCountBeforeLateOld"
+    ]
+    assert consecutive["ended"]["paused"] is True
+    assert consecutive["ended"]["active"] is False
+    assert consecutive["ended"]["proxyPosts"] == 1
+
+    round_trip = result["candidateRoundTrip"]
+    assert [stage["candidate"] for stage in round_trip["stages"]] == ["A", "B", "A"]
+    assert round_trip["proxyPosts"] == 1
+    for stage in round_trip["stages"]:
+        assert stage["playing"]["selected"] == stage["candidate"]
+        assert stage["playing"]["paused"] is False
+        assert stage["playing"]["active"] is True
+        assert stage["ended"]["paused"] is True
+        assert stage["ended"]["active"] is False
+        assert stage["ended"]["proxyPosts"] == 1
+
+    original = result["originalPlayable"]
+    assert original["playing"]["paused"] is False
+    assert original["playing"]["active"] is True
+    assert original["playing"]["proxyPosts"] == 0
+    assert original["ended"]["paused"] is True
+    assert original["ended"]["active"] is False
+    assert original["ended"]["proxyPosts"] == 0
 
 
 def test_export_api_receives_original_video_even_when_proxy_exists(tmp_path: Path) -> None:

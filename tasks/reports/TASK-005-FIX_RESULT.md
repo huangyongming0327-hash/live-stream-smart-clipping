@@ -188,3 +188,60 @@ H.264 Main / yuv420p、视频零起点、含音频时 AAC 和音频输出零起�
 系统、Node 延迟 Promise 和真实 FFmpeg 时间轴探针直接覆盖。转码关闭/取消、GPU/硬件编码、
 HLS、多清晰度、批量视频、多候选批量导出和 TASK-008 继续保留。独立审核报告未修改，下一步
 只能由独立审核 Codex 执行 TASK-005-FIX-R2。
+
+## 10. TASK-005-FIX3｜关闭 R2 剩余阻断
+
+### B1：目录与文件身份绑定
+
+缓存版本提升至 v3。创建、读取、校验、发布与失败清理期间持有受控目录的稳定句柄租约；Windows
+拒绝 junction/reparse point，并因句柄不共享删除而阻止生成中的目录移动和替换。每个已发布代理
+都有包含输入绑定、文件身份和内容 SHA-256 的所有权收据。临时代理先绑定文件身份，校验前后复核
+同一身份；最终代理与收据使用不覆盖现有目标的原子句柄重命名发布，未知竞争文件不会被替换或
+删除。失败清理只处理仍匹配本次身份的文件，不沿变化后的父路径删除外部同名哨兵。
+
+服务端不再只保存代理路径。代理 POST 同时保存校验后的文件身份；每次 GET、HEAD 和 Range 都
+重新打开并验证该身份，随后从同一个保持打开的句柄计算范围和发送数据。POST 后路径若被普通文件
+替换，三个读取方式均返回 404，替换文件保持不变且字节不会被提供。正常首次生成、重启后缓存
+复用、并发仅生成一次、token 与 Range 契约、原视频正式导出均保持。
+
+### B2：pending 与 active 播放代次
+
+生产 `review.js` 增加最新 pending 播放请求身份，并继续保留 active 请求身份。旧 Promise 迟到
+成功时，只有确实不存在更新的 pending 或 active 请求才允许清理旧播放；旧失败不能改写新请求
+状态。确定性 Node VM 测试直接执行生产脚本并检查中间状态，覆盖新请求 resolve 后 continuation
+执行前旧请求同轮 resolve、新请求仍 pending 时旧请求 resolve、两种完成顺序、连续点击、超时后
+新请求和 A→B→A。新候选播放时 `paused=false` 且区间状态有效，并在自己的 `end_ms` 停止；代理
+POST 始终为 1，原片正常可播时为 0。
+
+### 验证结果
+
+- review/proxy 全套：`81 passed`，退出码 0；
+- B1 Windows 路径与文件竞态定向：`15 passed, 66 deselected`，退出码 0；
+- B2 pytest：`1 passed, 80 deselected`；生产 Node harness 与两个 JavaScript 语法检查均退出码 0；
+- media/probe：`48 passed`，退出码 0；
+- source-only：基础 `280 passed, 1 deselected`，ASR `91 passed, 2 deselected`（1 条既有
+  `audioop` warning），`pip check` 通过，三个 stage 均退出码 0；
+- 完整 `pytest tests -q`：`317 passed, 2 failed`，退出码 1。仅有的两项失败仍是
+  `test_ffmpeg_install_source.py` 中既有安装器隔离测试，子 PowerShell 在预期 SHA/解压失败分支前
+  报 `Get-FileHash` 的 `CommandNotFoundException`；本任务没有修改该安装器，也没有把全量结果
+  记为通过。
+
+实际命令、退出码与结果：
+
+| 命令 | 退出码 | 结果 |
+| --- | ---: | --- |
+| `python -m pytest tests/test_review_and_export.py -o addopts= -q` | 0 | `81 passed` |
+| `python -m pytest tests/test_review_and_export.py -o addopts= -q -k "...B1 selectors..."` | 0 | `15 passed, 66 deselected` |
+| `python -m pytest tests/test_review_and_export.py -o addopts= -q -k deferred_play` | 0 | `1 passed, 80 deselected` |
+| `node tests/review_deferred_play_test.cjs src/liveclip/review/static/review.js` | 0 | 全部 deferred-play 场景通过；代理 POST 1 次，原片路径 0 次 |
+| `python -m pytest tests/test_media_unit.py tests/test_media_integration.py tests/test_media_sync.py -o addopts= -q` | 0 | `48 passed` |
+| `node --check src/liveclip/review/static/review.js` 与 `node --check tests/review_deferred_play_test.cjs` | 0 | 两个文件语法检查通过 |
+| `.\tools\github\Invoke-SourceOnlyTests.ps1` | 0 | 基础 `280 passed, 1 deselected`；ASR `91 passed, 2 deselected`；三个 stage 均为 0 |
+| `python -m pip check` | 0 | `No broken requirements found.` |
+| `python -m pytest tests -q` | 1 | `317 passed, 2 failed`；仅上述既有安装器隔离失败 |
+| `git diff --check` | 0 | 无空白错误；仅工作区 LF/CRLF 提示 |
+| `.\tools\github\Invoke-RepositorySafetyCheck.ps1 -Scope PublishCandidates` | 0 | `200` files、`200` text files、`0` issues |
+| `git diff --name-only` 白名单与禁改报告/TASK-008 检查 | 0 | 仅 8 个授权文件；无审核报告、TASK-008 或额外范围 |
+
+B3 生产实现与真实 FFmpeg 时间轴测试未修改；用户既有真实 GUI UAT 继续有效，本轮未使用浏览器、
+computer use 或 GUI 自动化。未新增依赖，未执行 TASK-008，历史 R/R2 审核报告保持不变。

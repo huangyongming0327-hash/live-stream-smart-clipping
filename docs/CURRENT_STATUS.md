@@ -168,6 +168,15 @@
 - 完整 `pytest tests -q` 为 `314 passed, 2 failed`；两项既有失败均来自 FFmpeg 安装器隔离
   测试中的子 PowerShell `CommandNotFoundException`，FIX2 未修改无关安装器。用户既有真实 GUI
   UAT 继续作为产品验收证据，本次安全与竞态修复不需要 Codex 追加 GUI 自动化。
+- TASK-005-FIX3 已关闭 R2 剩余 B1/B2：v3 缓存使用稳定目录租约、文件身份与所有权收据、
+  不可覆盖式原子发布和同一已验证句柄响应媒体；目录替换、未知最终文件及 POST 后代理替换均
+  关闭失败且不覆盖、删除或提供外部字节。播放状态区分最新 pending 与 active 请求，旧 Promise
+  不能暂停或覆盖更新请求。
+- FIX3 实测：review/proxy `81 passed`，B1 定向 `15 passed`，生产 JavaScript B2 harness 与
+  pytest 均通过，media/probe `48 passed`；source-only 为基础 `280 passed/1 deselected`、ASR
+  `91 passed/2 deselected`，`pip check` 通过。完整 pytest 为 `317 passed, 2 failed`，两项仍为
+  既有安装器隔离测试的子 PowerShell `CommandNotFoundException`。B3、历史审核报告、GUI UAT 与
+  TASK-008 均未改动；PR 保持 Draft，等待 FIX3 latest-head Actions 与后续 R3 独立审核。
 
 ## TASK-006
 

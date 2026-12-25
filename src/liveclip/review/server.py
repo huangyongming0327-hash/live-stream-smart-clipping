@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import re
 import secrets
 import threading
@@ -12,13 +13,19 @@ import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from liveclip.media import FFmpegPaths
 
 from .exporter import ExportResult, export_review_clip
-from .preview import PreviewResult, ensure_preview_proxy, validate_preview_media_path
+from .preview import (
+    PreviewFileIdentity,
+    PreviewResult,
+    ensure_preview_proxy,
+    open_validated_preview_media,
+    validate_preview_media_path,
+)
 from .schema import (
     CompletedExport,
     ReviewConflictError,
@@ -62,6 +69,7 @@ class ReviewApplication:
         self.export_lock = threading.Lock()
         self.preview_lock = threading.Lock()
         self.preview_path: Path | None = None
+        self.preview_identity: PreviewFileIdentity | None = None
         self.completed_export = load_completed_export(inputs)
         self.exported_candidate_id: str | None = (
             self.completed_export.candidate_id
@@ -241,19 +249,13 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             return False
         return start, end
 
-    def _send_media(
+    def _send_open_media(
         self,
-        media: Path,
+        handle: BinaryIO,
         *,
         head_only: bool,
-        missing_message: str,
-        missing_status: HTTPStatus = HTTPStatus.INTERNAL_SERVER_ERROR,
     ) -> None:
-        try:
-            size = media.stat().st_size
-        except OSError:
-            self._send_json(missing_status, {"error": missing_message})
-            return
+        size = os.fstat(handle.fileno()).st_size
         requested_range = self._range(size)
         if requested_range is False:
             self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
@@ -284,17 +286,30 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
         if head_only:
             return
         try:
-            with media.open("rb") as handle:
-                handle.seek(start)
-                remaining = length
-                while remaining:
-                    block = handle.read(min(1024 * 1024, remaining))
-                    if not block:
-                        break
-                    self.wfile.write(block)
-                    remaining -= len(block)
+            handle.seek(start)
+            remaining = length
+            while remaining:
+                block = handle.read(min(1024 * 1024, remaining))
+                if not block:
+                    break
+                self.wfile.write(block)
+                remaining -= len(block)
         except (BrokenPipeError, ConnectionResetError):
             return
+
+    def _send_media(
+        self,
+        media: Path,
+        *,
+        head_only: bool,
+        missing_message: str,
+        missing_status: HTTPStatus = HTTPStatus.INTERNAL_SERVER_ERROR,
+    ) -> None:
+        try:
+            with media.open("rb") as handle:
+                self._send_open_media(handle, head_only=head_only)
+        except OSError:
+            self._send_json(missing_status, {"error": missing_message})
 
     def _read_json(self) -> dict[str, Any] | None:
         try:
@@ -351,30 +366,27 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
                 missing_message="原视频暂时不可读。",
             )
         elif path == "/media/preview":
-            if self.app.preview_path is None:
+            if self.app.preview_path is None or self.app.preview_identity is None:
                 self._send_json(
                     HTTPStatus.NOT_FOUND,
                     {"error": "兼容预览尚未准备好。"},
                 )
                 return
             try:
-                preview_path = validate_preview_media_path(
+                with open_validated_preview_media(
                     self.app.preview_path,
                     self.app.inputs,
-                )
+                    self.app.preview_identity,
+                ) as preview_handle:
+                    self._send_open_media(preview_handle, head_only=head_only)
             except ReviewError:
                 self.app.preview_path = None
+                self.app.preview_identity = None
                 self._send_json(
                     HTTPStatus.NOT_FOUND,
                     {"error": "兼容预览尚未准备好。"},
                 )
                 return
-            self._send_media(
-                preview_path,
-                head_only=head_only,
-                missing_message="兼容预览尚未准备好。",
-                missing_status=HTTPStatus.NOT_FOUND,
-            )
         else:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "接口不存在。"})
 
@@ -400,10 +412,12 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
                         self.app.inputs,
                         paths=self.app.paths,
                     )
-                    self.app.preview_path = validate_preview_media_path(
+                    self.app.preview_identity = validate_preview_media_path(
                         result.path,
                         self.app.inputs,
+                        expected_identity=result.identity,
                     )
+                    self.app.preview_path = result.path
                 self._send_json(
                     HTTPStatus.OK,
                     {

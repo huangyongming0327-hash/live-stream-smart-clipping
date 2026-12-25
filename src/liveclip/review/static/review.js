@@ -40,6 +40,7 @@ const state = {
   rangePreviewActive: false,
   pendingStartMs: null,
   playRequestId: 0,
+  pendingPlayRequestId: null,
   activePlayRequestId: null,
 };
 
@@ -69,6 +70,7 @@ function showPreviewMessage(message, kind) {
 
 function invalidateRangePlayback() {
   state.playRequestId += 1;
+  state.pendingPlayRequestId = null;
   state.activePlayRequestId = null;
   state.rangePreviewActive = false;
   state.pendingStartMs = null;
@@ -78,6 +80,7 @@ function invalidateRangePlayback() {
 async function playSelectedRange() {
   invalidateRangePlayback();
   const requestId = state.playRequestId;
+  state.pendingPlayRequestId = requestId;
   state.pendingStartMs = state.startMs;
   elements.video.currentTime = state.startMs / 1000;
   const playPromise = Promise.resolve().then(() => elements.video.play());
@@ -85,6 +88,7 @@ async function playSelectedRange() {
     () => {
       if (
         requestId !== state.playRequestId &&
+        state.pendingPlayRequestId !== state.playRequestId &&
         state.activePlayRequestId !== state.playRequestId
       ) {
         elements.video.pause();
@@ -109,6 +113,7 @@ async function playSelectedRange() {
     window.clearTimeout(timeoutId);
   }
   if (requestId !== state.playRequestId) return false;
+  state.pendingPlayRequestId = null;
   state.activePlayRequestId = requestId;
   state.rangePreviewActive = true;
   return true;
@@ -395,6 +400,7 @@ elements.video.addEventListener("timeupdate", () => {
     currentMs >= state.endMs
   ) {
     state.rangePreviewActive = false;
+    state.pendingPlayRequestId = null;
     state.activePlayRequestId = null;
     elements.video.pause();
   }
