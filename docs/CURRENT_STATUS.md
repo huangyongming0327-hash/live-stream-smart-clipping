@@ -1,5 +1,12 @@
 # 当前状态
 
+## 2026-12-25 · PR #11 复审
+
+- 当前以 PR #11 的分支为准。FIX3 实现提交 `565b1ada` 与本地 `4524e3b` 的 Git 树一致。后续 `405dac95` 只把 Windows CI 的测试依赖放进临时虚拟环境，保留锁文件、测试筛选和依赖检查。
+- 复核通过了 R2 的缓存替换、未知文件保护、迟到播放请求和音频偏移场景。R3 复审结论为通过，评分 91/100。详细依据见 `tasks/reports/TASK-005-FIX-R3_AUDIT.md`。
+- [CI 运行 51783244605](https://github.com/huangyongming0327-hash/live-stream-smart-clipping/actions/runs/51783244605) 三项检查通过。基础测试 278 通过、2 跳过、1 未选，ASR 91 通过、2 未选，pip check 通过。合并判断仍须核对文档提交后的最新检查。
+- 受限本地环境全量测试 308 通过、10 失败、1 跳过，均因准备测试链接时权限不足。独立媒体测试 48 通过。未重做真实浏览器人工验收，未运行长时压力测试。
+
 ## TASK-000
 
 - 状态：TASK-000 / TASK-000-FIX 已最终通过独立只读复核。
@@ -143,7 +150,7 @@
 ## TASK-005-FIX
 
 - 状态：审核页浏览器兼容预览代理已完成实现、专项测试、完整 source-only、真实 Windows
-  FFmpeg 与用户真实浏览器人工 UAT；等待 Draft PR latest-head 三项 Actions 和最终 handoff。
+  FFmpeg 与用户真实浏览器人工 UAT。最新复核见文首。
 - 页面仍先播放 token 保护的原视频；媒体错误、播放启动失败、超时或浏览器只保留音频而跳过
   视频轨时，自动生成并切换到完整时长代理。原片可播放时不会请求或生成代理。
 - 代理使用 CPU `libx264` Main、yuv420p、`veryfast`、CRF 29、2 编码线程和 faststart；最大
@@ -176,7 +183,7 @@
   pytest 均通过，media/probe `48 passed`；source-only 为基础 `280 passed/1 deselected`、ASR
   `91 passed/2 deselected`，`pip check` 通过。完整 pytest 为 `317 passed, 2 failed`，两项仍为
   既有安装器隔离测试的子 PowerShell `CommandNotFoundException`。B3、历史审核报告、GUI UAT 与
-  TASK-008 均未改动；PR 保持 Draft，等待 FIX3 latest-head Actions 与后续 R3 独立审核。
+  TASK-008 均未改动。后续 R3 结果和 CI 复测见文首。
 
 ## TASK-006
 
@@ -312,13 +319,11 @@
 - TASK-005 已通过独立审核并合并。
 - TASK-006 已通过独立审核并合并。
 - TASK-007 及修复已进入当前 `master`，字幕烧录与独立 SRT 基线继续有效。
-- TASK-005-FIX2 代码、自动测试、真实 Windows/FFmpeg 探针和文档已完成；等待 Draft PR #11
-  latest-head 三项检查和最终 handoff，之后交由独立审核 Codex 执行 TASK-005-FIX-R2。
+- TASK-005-FIX3 已完成 R3 复审。PR #11 保留为草稿，尚未进入 master。
 
 ## 建议下一步
 
-- 下一步只更新现有 TASK-005-FIX Draft PR #11，等待 latest-head 三项 Actions 并生成完整
-  handoff；保持 Draft，不执行 Ready、merge、auto-merge 或 TASK-008。
+- 核对 PR #11 最新提交的三项检查和 R3 报告后，由用户决定是否转为 Ready 及手动合并。后续开发从更新后的远端主分支开始，不重复推送同树的本地 FIX3。本轮未启动 TASK-008。
 
 ## 约束核验
 
