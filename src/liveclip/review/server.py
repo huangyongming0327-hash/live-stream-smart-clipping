@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import re
 import secrets
 import threading
@@ -12,12 +13,19 @@ import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from liveclip.media import FFmpegPaths
 
 from .exporter import ExportResult, export_review_clip
+from .preview import (
+    PreviewFileIdentity,
+    PreviewResult,
+    ensure_preview_proxy,
+    open_validated_preview_media,
+    validate_preview_media_path,
+)
 from .schema import (
     CompletedExport,
     ReviewConflictError,
@@ -39,6 +47,7 @@ MAX_REQUEST_BYTES = 16_384
 
 
 Exporter = Callable[..., ExportResult]
+PreviewGenerator = Callable[..., PreviewResult]
 
 
 class ReviewApplication:
@@ -48,14 +57,19 @@ class ReviewApplication:
         token: str,
         *,
         exporter: Exporter,
+        preview_generator: PreviewGenerator,
         paths: FFmpegPaths | None,
         heartbeat_timeout_seconds: float,
     ) -> None:
         self.inputs = inputs
         self.token = token
         self.exporter = exporter
+        self.preview_generator = preview_generator
         self.paths = paths
         self.export_lock = threading.Lock()
+        self.preview_lock = threading.Lock()
+        self.preview_path: Path | None = None
+        self.preview_identity: PreviewFileIdentity | None = None
         self.completed_export = load_completed_export(inputs)
         self.exported_candidate_id: str | None = (
             self.completed_export.candidate_id
@@ -235,13 +249,13 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             return False
         return start, end
 
-    def _send_media(self, *, head_only: bool) -> None:
-        media = self.app.inputs.video_path
-        try:
-            size = media.stat().st_size
-        except OSError:
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "原视频暂时不可读。"})
-            return
+    def _send_open_media(
+        self,
+        handle: BinaryIO,
+        *,
+        head_only: bool,
+    ) -> None:
+        size = os.fstat(handle.fileno()).st_size
         requested_range = self._range(size)
         if requested_range is False:
             self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
@@ -272,17 +286,30 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
         if head_only:
             return
         try:
-            with media.open("rb") as handle:
-                handle.seek(start)
-                remaining = length
-                while remaining:
-                    block = handle.read(min(1024 * 1024, remaining))
-                    if not block:
-                        break
-                    self.wfile.write(block)
-                    remaining -= len(block)
+            handle.seek(start)
+            remaining = length
+            while remaining:
+                block = handle.read(min(1024 * 1024, remaining))
+                if not block:
+                    break
+                self.wfile.write(block)
+                remaining -= len(block)
         except (BrokenPipeError, ConnectionResetError):
             return
+
+    def _send_media(
+        self,
+        media: Path,
+        *,
+        head_only: bool,
+        missing_message: str,
+        missing_status: HTTPStatus = HTTPStatus.INTERNAL_SERVER_ERROR,
+    ) -> None:
+        try:
+            with media.open("rb") as handle:
+                self._send_open_media(handle, head_only=head_only)
+        except OSError:
+            self._send_json(missing_status, {"error": missing_message})
 
     def _read_json(self) -> dict[str, Any] | None:
         try:
@@ -333,7 +360,33 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
                 ),
             )
         elif path == "/media":
-            self._send_media(head_only=head_only)
+            self._send_media(
+                self.app.inputs.video_path,
+                head_only=head_only,
+                missing_message="原视频暂时不可读。",
+            )
+        elif path == "/media/preview":
+            if self.app.preview_path is None or self.app.preview_identity is None:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "兼容预览尚未准备好。"},
+                )
+                return
+            try:
+                with open_validated_preview_media(
+                    self.app.preview_path,
+                    self.app.inputs,
+                    self.app.preview_identity,
+                ) as preview_handle:
+                    self._send_open_media(preview_handle, head_only=head_only)
+            except ReviewError:
+                self.app.preview_path = None
+                self.app.preview_identity = None
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "兼容预览尚未准备好。"},
+                )
+                return
         else:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "接口不存在。"})
 
@@ -351,6 +404,40 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/heartbeat":
             self.app.touch_heartbeat()
             self._send_json(HTTPStatus.OK, {"ok": True})
+            return
+        if path == "/api/preview-proxy":
+            try:
+                with self.app.preview_lock:
+                    result = self.app.preview_generator(
+                        self.app.inputs,
+                        paths=self.app.paths,
+                    )
+                    self.app.preview_identity = validate_preview_media_path(
+                        result.path,
+                        self.app.inputs,
+                        expected_identity=result.identity,
+                    )
+                    self.app.preview_path = result.path
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "status": "ready",
+                        "cached": result.cached,
+                        "width": result.width,
+                        "height": result.height,
+                        "file_size_bytes": result.file_size_bytes,
+                    },
+                )
+            except ReviewError:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": "兼容预览生成失败，暂时无法人工预览。"},
+                )
+            except Exception:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": "兼容预览发生未预期错误，未发布缓存文件。"},
+                )
             return
         if path != "/api/export":
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "接口不存在。"})
@@ -429,6 +516,7 @@ def create_review_server(
     *,
     token: str | None = None,
     exporter: Exporter = export_review_clip,
+    preview_generator: PreviewGenerator = ensure_preview_proxy,
     paths: FFmpegPaths | None = None,
     heartbeat_timeout_seconds: float = 10.0,
     heartbeat_check_seconds: float = 1.0,
@@ -443,6 +531,7 @@ def create_review_server(
             inputs,
             runtime_token,
             exporter=exporter,
+            preview_generator=preview_generator,
             paths=paths,
             heartbeat_timeout_seconds=heartbeat_timeout_seconds,
         ),

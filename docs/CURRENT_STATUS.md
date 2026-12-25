@@ -1,5 +1,12 @@
 # 当前状态
 
+## 2026-12-25 · PR #11 复审
+
+- 当前以 PR #11 的分支为准。FIX3 实现提交 `565b1ada` 与本地 `4524e3b` 的 Git 树一致。后续 `405dac95` 只把 Windows CI 的测试依赖放进临时虚拟环境，保留锁文件、测试筛选和依赖检查。
+- 复核通过了 R2 的缓存替换、未知文件保护、迟到播放请求和音频偏移场景。R3 复审结论为通过，评分 91/100。详细依据见 `tasks/reports/TASK-005-FIX-R3_AUDIT.md`。
+- [CI 运行 51783244605](https://github.com/huangyongming0327-hash/live-stream-smart-clipping/actions/runs/51783244605) 三项检查通过。基础测试 278 通过、2 跳过、1 未选，ASR 91 通过、2 未选，pip check 通过。合并判断仍须核对文档提交后的最新检查。
+- 受限本地环境全量测试 308 通过、10 失败、1 跳过，均因准备测试链接时权限不足。独立媒体测试 48 通过。未重做真实浏览器人工验收，未运行长时压力测试。
+
 ## TASK-000
 
 - 状态：TASK-000 / TASK-000-FIX 已最终通过独立只读复核。
@@ -140,6 +147,44 @@
   停止且没有残留 Python 审核进程。真实输入、review、MP4、SRT 和运行状态继续被 Git
   忽略。
 
+## TASK-005-FIX
+
+- 状态：审核页浏览器兼容预览代理已完成实现、专项测试、完整 source-only、真实 Windows
+  FFmpeg 与用户真实浏览器人工 UAT。最新复核见文首。
+- 页面仍先播放 token 保护的原视频；媒体错误、播放启动失败、超时或浏览器只保留音频而跳过
+  视频轨时，自动生成并切换到完整时长代理。原片可播放时不会请求或生成代理。
+- 代理使用 CPU `libx264` Main、yuv420p、`veryfast`、CRF 29、2 编码线程和 faststart；最大
+  1280×720、不放大且保持宽高比；原片有音频时转为 AAC，无音频时不强造音轨。
+- 缓存名绑定代理版本和完整原视频 SHA；缓存复用前必须再次验证编码、像素格式、尺寸、宽高比、
+  时长和音频。唯一 `.part` 通过输入哈希复核与 ffprobe 后才原子发布。
+- `/api/preview-proxy` 和 `/media/preview` 沿用运行时 token；代理媒体支持 GET、HEAD、Range、
+  206 和 416。同一审核服务并发请求只启动一个 FFmpeg。
+- 用户真实浏览器人工 UAT 确认代理视频和声音、同候选重复预览、end 自动停止、A→B 与 B→A
+  候选切换、无红色错误及完全重启后的代理缓存复用均通过。候选切换使用独立区间播放和待定位
+  状态隔离旧媒体事件，不会递归生成代理或残留在上一候选结束点。
+- 正式导出仍从原视频生成 H.264/AAC 成片，烧录字幕可见且独立 SRT 存在；原视频、timeline、
+  analysis SHA 前后不变。专项为 69 passed；source-only 为 268 passed/1 deselected、ASR
+  91 passed/2 deselected，均 0 failed，`pip check` 通过。
+- TASK-005-FIX2 已关闭独立审核的三个阻断：版本化所有权缓存拒绝 Windows junction/reparse
+  point、symlink 和异常类型；`/media/preview` 只提供当前服务成功验证的代理；播放请求代次
+  隔离超时后的迟到 `play()`；代理保留音频相对视频的起始偏移并校验视频零起点与完整时间轴。
+- FIX2 真实定向结果：Windows 路径安全 `5 passed`，生产 `review.js` Node deferred-play
+  `1 passed`，真实 FFmpeg 时间轴 `2 passed`，review/proxy 全项 `78 passed`，媒体解析
+  `29 passed`。source-only 为基础 `277 passed/1 deselected`、ASR `91 passed/2 deselected`，
+  `pip check` 通过。
+- 完整 `pytest tests -q` 为 `314 passed, 2 failed`；两项既有失败均来自 FFmpeg 安装器隔离
+  测试中的子 PowerShell `CommandNotFoundException`，FIX2 未修改无关安装器。用户既有真实 GUI
+  UAT 继续作为产品验收证据，本次安全与竞态修复不需要 Codex 追加 GUI 自动化。
+- TASK-005-FIX3 已关闭 R2 剩余 B1/B2：v3 缓存使用稳定目录租约、文件身份与所有权收据、
+  不可覆盖式原子发布和同一已验证句柄响应媒体；目录替换、未知最终文件及 POST 后代理替换均
+  关闭失败且不覆盖、删除或提供外部字节。播放状态区分最新 pending 与 active 请求，旧 Promise
+  不能暂停或覆盖更新请求。
+- FIX3 实测：review/proxy `81 passed`，B1 定向 `15 passed`，生产 JavaScript B2 harness 与
+  pytest 均通过，media/probe `48 passed`；source-only 为基础 `280 passed/1 deselected`、ASR
+  `91 passed/2 deselected`，`pip check` 通过。完整 pytest 为 `317 passed, 2 failed`，两项仍为
+  既有安装器隔离测试的子 PowerShell `CommandNotFoundException`。B3、历史审核报告、GUI UAT 与
+  TASK-008 均未改动。后续 R3 结果和 CI 复测见文首。
+
 ## TASK-006
 
 - 状态：单 MP4 端到端统一入口、阶段复用/恢复、隐私最小化 `pipeline_status.json`、
@@ -164,9 +209,8 @@
 
 ## TASK-007
 
-- 状态：独立审核为 84/100，并要求修复单引号字幕路径阻断与完成态/SRT 一致性；TASK-007-FIX
-  已完成最小本地实现、自动测试和真实 Windows FFmpeg 验证，等待同一 Draft PR latest-head
-  三项 Actions，之后仍必须再次独立复审。
+- 状态：TASK-007 及其单引号字幕路径、完成态/SRT 一致性修复已进入当前 `master`；字幕烧录
+  和独立 SRT 是 TASK-005-FIX 正式导出的稳定基线。
 - 非空最终 SRT 与裁剪视频在同一次 FFmpeg H.264/AAC 导出中烧录；字幕固定为微软雅黑优先、
   白字、黑色描边、底部居中和安全边距，目标字号按视频高度取 24/28/32 px 三档并换算为
   libass 坐标。没有新增样式编辑、动画、翻译、纠错、改写、ASR 或文本模型调用。
@@ -271,16 +315,15 @@
 - 20窗口人工听音与结果分析已完成；MVP主模型为Paraformer、备用模型为SenseVoice，决策为高置信`confirmed_mvp_baseline`。
 - TASK-002-HUMAN-002 的发布完整性阻断已修复并复核；PR #4 已合并，TASK-002 已关闭。
 - TASK-003 已通过独立审核并合并；其非阻断 backlog 未在 TASK-004 或 TASK-005 顺手修复。
-- TASK-004 已通过独立审核并合并；其候选在 TASK-005 中仍全部默认待审核。
+- TASK-004 及 TASK-004-FIX 已合并；PR #10 已进入当前 `master`，候选在审核页仍默认待审核。
 - TASK-005 已通过独立审核并合并。
-- TASK-006 已通过独立审核并合并；PR #8 是 TASK-007 的最新 `master` 基线。
-- TASK-007-FIX 本地实现、自动测试和真实特殊路径验证已完成；等待同一 Draft PR 三项检查，
-  之后仍需新的独立复审结论。
+- TASK-006 已通过独立审核并合并。
+- TASK-007 及修复已进入当前 `master`，字幕烧录与独立 SRT 基线继续有效。
+- TASK-005-FIX3 已完成 R3 复审。PR #11 保留为草稿，尚未进入 master。
 
 ## 建议下一步
 
-- 下一步只继续 TASK-007-FIX 的 Draft PR 三项 Actions 与交接，再进行独立复审；保持 Draft，
-  不执行 TASK-008。
+- 核对 PR #11 最新提交的三项检查和 R3 报告后，由用户决定是否转为 Ready 及手动合并。后续开发从更新后的远端主分支开始，不重复推送同树的本地 FIX3。本轮未启动 TASK-008。
 
 ## 约束核验
 
@@ -295,6 +338,8 @@
   状态、日志、结果、报告或 Git；真实 timeline/analysis/state 均未上传；
 - TASK-005 没有向互联网发送视频、字幕或审核数据；原视频、timeline 和 analysis 未修改，
   真实 review、导出 MP4/SRT、运行数据和项目本地 FFmpeg 均未上传。
+- TASK-005-FIX 的合成验证与用户真实人工 UAT 数据均留在 Git 忽略目录；代理、review、成片、
+  SRT 和抽帧均未上传。没有重跑 ASR、爆点分析或模型请求。
 - TASK-007 复用现有 timeline/analysis，不重新调用 ASR 或文本模型；原视频、timeline、
   analysis SHA 不变，真实烧录 MP4、独立 SRT、review 和抽帧均留在 Git 忽略目录。没有下载
   或移动模型，没有修改系统执行别名，没有执行 TASK-008。
